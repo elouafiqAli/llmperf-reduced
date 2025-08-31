@@ -8,13 +8,11 @@ import re
 import time
 import random
 from typing import Any, Dict, List, Optional, Tuple
-
+from datasets import load_dataset
 import pandas as pd
 import ray
-
 from llmperf import common_metrics
 from llmperf.common import SUPPORTED_APIS, construct_clients
-
 from llmperf.models import RequestConfig
 from llmperf.requests_launcher import RequestsLauncher
 from llmperf.utils import (
@@ -23,8 +21,31 @@ from llmperf.utils import (
     sample_random_positive_int,
 )
 from tqdm import tqdm
-
 from transformers import LlamaTokenizerFast
+
+def generate_sharegpt_prompt(mean_input_tokens: int, stddev_input_tokens: int, tokenizer) -> str:
+    # Load ShareGPT dataset (downloads/caches automatically via Hugging Face)
+    dataset = load_dataset("anon8231489123/ShareGPT_Vicuna_unfiltered", split="train")
+    
+    # Randomly sample a conversation
+    sample = random.choice(dataset)
+    conversation = sample['conversations']
+    
+    # Format as a single prompt string (concatenate turns, focusing on user-like inputs for benchmarking)
+    prompt = ""
+    for turn in conversation:
+        if turn['from'] == 'human':
+            prompt += f"User: {turn['value']}\n"
+        elif turn['from'] == 'gpt':
+            prompt += f"Assistant: {turn['value']}\n"
+    
+    # Truncate to approximate Gaussian-distributed token length
+    tokens = tokenizer.encode(prompt)
+    target_length = max(1, int(random.gauss(mean_input_tokens, stddev_input_tokens)))  # Ensure positive
+    truncated_tokens = tokens[:target_length]
+    prompt = tokenizer.decode(truncated_tokens)
+    
+    return prompt
 
 def get_token_throughput_latencies(
     model: str,
@@ -39,7 +60,6 @@ def get_token_throughput_latencies(
     llm_api="openai",
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Get the token throughput and latencies for the given model.
-
     Args:
         model: The name of the model to query.
         mean_input_tokens: The mean number of tokens to send in the prompt for the request.
@@ -52,22 +72,18 @@ def get_token_throughput_latencies(
             this to increase the amount of load and vice versa.
         test_timeout_s: The amount of time to run the test for before reporting results.
         llm_api: The name of the llm api to use. Either "openai" or "litellm".
-
     Returns:
         A summary of the performance metrics collected across all completed requests
         (e.g. throughput, latencies, etc.)
         The individual metrics for each request.
     """
     random.seed(11111)
-
     tokenizer = LlamaTokenizerFast.from_pretrained(
         "hf-internal-testing/llama-tokenizer"
     )
     get_token_length = lambda text: len(tokenizer.encode(text))
-    
     if not additional_sampling_params:
         additional_sampling_params = {}
-
     completed_requests_lock = threading.Lock()
     completed_requests = []
     num_completed_requests = 0
@@ -79,27 +95,18 @@ def get_token_throughput_latencies(
             mean_output_tokens, stddev_output_tokens
         ))
         num_output_tokens_list.append(num_output_tokens)
-
-        prompts.append(randomly_sample_sonnet_lines_prompt(
-            prompt_tokens_mean=mean_input_tokens,
-            prompt_tokens_stddev=stddev_input_tokens,
-            expect_output_tokens=num_output_tokens,
-            tokenizer=tokenizer
-        ))
+        prompts.append(generate_sharegpt_prompt(mean_input_tokens, stddev_input_tokens, tokenizer))
     start_time = time.monotonic()
     pbar = tqdm(total=max_num_completed_requests)
-
     def launch_request(thread_index):
         nonlocal num_completed_requests
         clients = construct_clients(llm_api=llm_api, num_clients=1)
         req_launcher = RequestsLauncher(clients)
         request_index = thread_index % max_num_completed_requests
-
         while (
             time.monotonic() - start_time < test_timeout_s
             and num_completed_requests < max_num_completed_requests
         ):
-
             default_sampling_params = {"max_tokens": num_output_tokens_list[request_index] }
             default_sampling_params.update(additional_sampling_params)
             request_config = RequestConfig(
@@ -109,7 +116,6 @@ def get_token_throughput_latencies(
                 llm_api=llm_api,
             )
             req_launcher.launch_requests(request_config)
-
             outs = req_launcher.get_next_ready()
             all_metrics = []
             for out in outs:
@@ -129,21 +135,17 @@ def get_token_throughput_latencies(
                         pbar.update(len(all_metrics))
                         num_completed_requests += len(all_metrics)
                         request_index = (request_index + num_concurrent_requests) % max_num_completed_requests
-
     threads = []
     for i in range(num_concurrent_requests):
         thread = threading.Thread(target=launch_request, args=(i,))
         threads.append(thread)
         thread.start()
-
     for thread in threads:
         thread.join()
-
     pbar.close()
     end_time = time.monotonic()
     if end_time - start_time >= test_timeout_s:
         print("Test timed out before all requests could be completed.")
-
     # check one last time that there are no remaining results to collect.
     clients = construct_clients(llm_api=llm_api, num_clients=1)
     req_launcher = RequestsLauncher(clients)
@@ -162,10 +164,8 @@ def get_token_throughput_latencies(
                 request_metrics[common_metrics.NUM_TOTAL_TOKENS] = request_metrics[common_metrics.NUM_INPUT_TOKENS] + num_output_tokens
                 request_metrics[common_metrics.REQ_OUTPUT_THROUGHPUT] = num_output_tokens / request_metrics[common_metrics.E2E_LAT]
                 completed_requests.extend(request_metrics)
-
     print(f"\Results for token benchmark for {model} queried with the {llm_api} api.\n")
     ret = metrics_summary(completed_requests, start_time, end_time)
-
     metadata = {
         "model": model,
         "mean_input_tokens": mean_input_tokens,
@@ -175,22 +175,17 @@ def get_token_throughput_latencies(
         "num_concurrent_requests": num_concurrent_requests,
         "additional_sampling_params": additional_sampling_params,
     }
-
     metadata["results"] = ret
-        
     return metadata, completed_requests
-
 
 def metrics_summary(
     metrics: List[Dict[str, Any]], start_time: int, end_time: int
 ) -> Dict[str, Any]:
     """Generate a summary over metrics generated from potentially multiple instances of this client.
-
     Args:
         metrics: The metrics to summarize.
         start_time: The time the test started.
         end_time: The time the test ended.
-
     Returns:
         A summary with the following information:
             - Overall throughput (generated tokens / total test time)
@@ -206,17 +201,14 @@ def metrics_summary(
                 - User throughput (tokens / s)
     """
     ret = {}
-
     def flatten(item):
         for sub_item in item:
             if isinstance(sub_item, Iterable) and not isinstance(sub_item, str):
                 yield from flatten(sub_item)
             else:
                 yield sub_item
-
     df = pd.DataFrame(metrics)
     df_without_errored_req = df[df[common_metrics.ERROR_CODE].isna()]
-    
     for key in [
         common_metrics.INTER_TOKEN_LAT,
         common_metrics.TTFT,
@@ -232,21 +224,19 @@ def metrics_summary(
         quantiles_reformatted_keys = {}
         for quantile, value in quantiles.items():
             reformatted_key = f"p{int(quantile * 100)}"
-            print(f"    {reformatted_key} = {value}")
+            print(f" {reformatted_key} = {value}")
             quantiles_reformatted_keys[reformatted_key] = value
         ret[key]["quantiles"] = quantiles_reformatted_keys
         mean = series.mean()
-        print(f"    mean = {mean}")
+        print(f" mean = {mean}")
         ret[key]["mean"] = mean
-        print(f"    min = {series.min()}")
+        print(f" min = {series.min()}")
         ret[key]["min"] = series.min()
-        print(f"    max = {series.max()}")
+        print(f" max = {series.max()}")
         ret[key]["max"] = series.max()
-        print(f"    stddev = {series.std()}")
+        print(f" stddev = {series.std()}")
         ret[key]["stddev"] = series.std()
-
     ret[common_metrics.NUM_REQ_STARTED] = len(metrics)
-
     error_codes = df[common_metrics.ERROR_CODE].dropna()
     num_errors = len(error_codes)
     ret[common_metrics.ERROR_RATE] = num_errors / len(metrics) if len(metrics) else 0
@@ -258,26 +248,20 @@ def metrics_summary(
         print("Error Code Frequency")
         print(error_code_frequency)
     ret[common_metrics.ERROR_CODE_FREQ] = str(error_code_frequency)
-
     overall_output_throughput = df_without_errored_req[
         common_metrics.NUM_OUTPUT_TOKENS
     ].sum() / (end_time - start_time)
-
     print(f"Overall Output Throughput: {overall_output_throughput}")
     ret[common_metrics.OUTPUT_THROUGHPUT] = overall_output_throughput
-
     num_completed_requests = len(df_without_errored_req)
     num_completed_requests_per_min = (
         num_completed_requests / (end_time - start_time) * 60
     )
     print(f"Number Of Completed Requests: {num_completed_requests}")
     print(f"Completed Requests Per Minute: {num_completed_requests_per_min}")
-
     ret[common_metrics.NUM_COMPLETED_REQUESTS] = num_completed_requests
     ret[common_metrics.COMPLETED_REQUESTS_PER_MIN] = num_completed_requests_per_min
-    
     return ret
-
 
 def run_token_benchmark(
     llm_api: str,
@@ -315,7 +299,6 @@ def run_token_benchmark(
             "the minimum number of input tokens that will be sent is 41"
             " because of the prompting logic right now"
         )
-
     summary, individual_responses = get_token_throughput_latencies(
         model=model,
         llm_api=llm_api,
@@ -328,31 +311,26 @@ def run_token_benchmark(
         num_concurrent_requests=num_concurrent_requests,
         additional_sampling_params=json.loads(additional_sampling_params),
     )
-
     if results_dir:
         filename = f"{model}_{mean_input_tokens}_{mean_output_tokens}"
         filename = re.sub(r"[^\w\d-]+", "-", filename)
         filename = re.sub(r"-{2,}", "-", filename)
         summary_filename = f"{filename}_summary"
         individual_responses_filename = f"{filename}_individual_responses"
-
         # Update to metadata.
         summary.update(user_metadata)
-
         results = LLMPerfResults(name=summary_filename, metadata=summary)
         results_dir = Path(results_dir)
         if not results_dir.exists():
             results_dir.mkdir(parents=True)
         elif not results_dir.is_dir():
             raise ValueError(f"{results_dir} is not a directory")
-
         try:
             with open(results_dir / f"{summary_filename}.json", "w") as f:
                 json.dump(results.to_dict(), f, indent=4, default=str)
         except Exception as e:
             print(results.to_dict())
             raise e
-
         try:
             with open(results_dir / f"{individual_responses_filename}.json", "w") as f:
                 json.dump(individual_responses, f, indent=4)
@@ -360,11 +338,9 @@ def run_token_benchmark(
             print(individual_responses)
             raise e
 
-
 args = argparse.ArgumentParser(
     description="Run a token throughput and latency benchmark."
 )
-
 args.add_argument(
     "--model", type=str, required=True, help="The model to use for this load test."
 )
@@ -462,19 +438,16 @@ args.add_argument(
         "name=foo,bar=1. These will be added to the metadata field of the results. "
     ),
 )
-
 if __name__ == "__main__":
     env_vars = dict(os.environ)
     ray.init(runtime_env={"env_vars": env_vars})
     args = args.parse_args()
-
     # Parse user metadata.
     user_metadata = {}
     if args.metadata:
         for item in args.metadata.split(","):
             key, value = item.split("=")
             user_metadata[key] = value
-
     run_token_benchmark(
         llm_api=args.llm_api,
         model=args.model,
